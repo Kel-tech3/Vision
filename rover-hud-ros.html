@@ -1,0 +1,209 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Rover HUD</title>
+<meta name="claude:search" content="A game-style heads-up display for a small camera rover. Drive a simulated robot and watch telemetry, object recognition, decisions and a live map as thin transparent text over the camera view.">
+<link href="https://fonts.googleapis.com/css2?family=Courier+Prime:wght@400;700&family=B612+Mono:wght@400;700&display=swap" rel="stylesheet">
+<style>
+html,body{margin:0;height:100%;background:#000;overflow:hidden}
+:root{box-sizing:border-box;padding:env(safe-area-inset-top,0) 0 env(safe-area-inset-bottom,0)}
+body{font:16px 'Courier Prime','Courier New',monospace;color:#e9f3f2;-webkit-user-select:none;user-select:none}
+canvas{width:100%;height:100%;display:block;touch-action:none}
+button,select,#n{font:inherit;color:inherit;background:#000a;border:1px solid #8fe6ea88;padding:8px 12px}
+.top{position:fixed;top:calc(env(safe-area-inset-top,0px) + 10px)}
+#mode{left:max(12px,env(safe-area-inset-left));font-weight:700;font-size:20px;color:#8fe6ea}
+#gear{right:max(12px,env(safe-area-inset-right))}
+#p{position:fixed;right:max(12px,env(safe-area-inset-right));top:60px;bottom:12px;height:max-content;max-height:calc(100% - 72px);overflow:auto;width:290px;background:#020809e8;border-left:2px solid #8fe6ea;padding:6px 14px}
+#p[hidden],#f{display:none}
+#p label{display:flex;justify-content:space-between;align-items:center;gap:10px;min-height:44px}
+#p input[type=checkbox]{width:22px;height:22px;accent-color:#8fe6ea}
+#p input[type=range]{width:120px;accent-color:#8fe6ea}
+#p select{max-width:180px}
+#n{position:fixed;left:50%;top:28%;transform:translateX(-50%);display:none;color:#ffa24a;user-select:text;-webkit-user-select:text}
+#r{display:none;position:fixed;inset:0;background:#000;align-items:center;justify-content:center;z-index:9}
+@media (orientation:portrait) and (pointer:coarse){#r{display:flex}}
+</style></head><body>
+<canvas id="c" aria-label="Rover camera view with heads-up display"></canvas>
+<button id="mode" class="top">Auto</button><button id="gear" class="top" aria-expanded="false">Configure</button>
+<div id="p" hidden>
+<label>Task<select id="task"></select></label>
+<label>Spoken responses<input id="say" type="checkbox"></label>
+<label>Top speed<input id="vm" type="range" min=".2" max="1" step=".1" value=".6"></label>
+<label>Keep clear<input id="clr" type="range" min=".8" max="2" step=".1" value="1.3"></label>
+<label>Depth view<input id="dep" type="checkbox"></label>
+<label>Update map<input id="liv" type="checkbox" checked></label>
+<label>Large map<input id="bg" type="checkbox"></label>
+<label>Declutter<input id="cln" type="checkbox"></label>
+<label>Font<select id="font"><option value="'Courier Prime','Courier New'">Courier</option><option value="'B612 Mono'">B612 Mono</option></select></label>
+<button id="load">Load photo as feed</button>
+</div>
+<input id="f" type="file" accept="image/*"><input id="n" placeholder="Name it, then Enter" aria-label="Object name">
+<div id="r">Turn your device sideways</div>
+<script>
+let W=1600,H=900,CX=800,CY=450,F=900,stick=null,spoke=0;
+const g=c.getContext('2d'),INK='#e9f3f2',ICE='#8fe6ea',AMB='#ffa24a',RED='#ff5a52',TAU=Math.PI*2;
+const objs=[['crate',2.5,.4,.4,.35],['chair',3,2.6,.5,.8],['tmp-03',.5,3,.25,.3],['cone',-2.5,2,.25,.45],['tmp-04',-2.8,-1.5,.35,.2],['backpack',0,-2.6,.35,.4],['crate',3.2,-2,.4,.35]].map(([label,x,y,w,h],i)=>({label,x,y,w,h,conf:.93-i*.04,seen:false}));
+const way=[[3.5,1.5],[0,3.8],[-3.5,0],[0,-3.5],[3,-.8]];
+const S={x:0,y:0,th:0,v:0,w:0,batt:87,dist:0,near:9,act:'',why:'',conf:1};
+let wp=0,keys={},manual=0,depth=false,live=true,big=false,clean=false,photo=null,t=0,log=[],trail=[],hits=[],naming=null;
+const wrap=a=>Math.atan2(Math.sin(a),Math.cos(a));
+const rel=(x,y)=>{const dx=x-S.x,dy=y-S.y,co=Math.cos(S.th),si=Math.sin(S.th);return[dx*co+dy*si,-dx*si+dy*co]}; // forward, left
+const pr=(f,l,z=0)=>[CX-l*F/f,H*.44+(.35-z)*F/f];
+
+function speak(m){if(say.checked&&window.speechSynthesis){speechSynthesis.cancel();speechSynthesis.speak(new SpeechSynthesisUtterance(m))}}
+function step(dt){
+  if(host)return liveStep(dt);
+  t+=dt;let v=0,w=0,act,why,conf=.96;const k=task.value,max=+vm.value,keep=+clr.value;
+  const goal=k=='patrol'?{x:way[wp][0],y:way[wp][1]}:k=='home'?{x:0,y:0}:k=='hold'?null:objs[k];
+  const ahead=objs.filter(o=>o!==goal).map(o=>[o,...rel(o.x,o.y)]).filter(a=>a[1]>0&&Math.abs(a[2])<.55).sort((a,b)=>a[1]-b[1])[0];
+  S.near=ahead?ahead[1]:9;
+  if(manual){const up=keys.w||keys.arrowup,dn=keys.s||keys.arrowdown,lf=keys.a||keys.arrowleft,rt=keys.d||keys.arrowright;
+    v=up?max:dn?-.7*max:stick?stick.v*max:0;w=lf?1.1:rt?-1.1:stick?stick.w*1.1:0;act='Manual drive';why='you have control';
+    if(v>0&&S.near<.6){v=0;act='Hard stop';why='obstacle inside 0.6 m'}}
+  else if(!goal){act='Holding position';why='waiting for a task'}
+  else{const d=Math.hypot(goal.x-S.x,goal.y-S.y),close=d<(goal.label?.9:.5);
+    if(close&&k=='patrol')wp=(wp+1)%way.length;
+    if(close&&k!='patrol'){act=goal.label?'Found '+goal.label:'Back at start';why='task complete'}
+    else{const e=wrap(Math.atan2(goal.y-S.y,goal.x-S.x)-S.th);w=Math.max(-1,Math.min(1,e*1.8));v=max*Math.max(.15,Math.cos(e));
+      act=k=='patrol'?'Patrolling to point '+(wp+1):k=='home'?'Returning to start':'Going to '+goal.label;why='path clear';
+      if(S.near<keep){const d=ahead[2]>0?-1:1;w=d*1.2;v=Math.min(.2,max);act='Steering '+(d>0?'left':'right');why=ahead[0].label+' ahead';conf=.6+.3*(1-S.near/keep)}}}
+  S.v+=(v-S.v)*Math.min(1,dt*5);S.w+=(w-S.w)*Math.min(1,dt*6);
+  S.th=wrap(S.th+S.w*dt);S.x+=S.v*Math.cos(S.th)*dt;S.y+=S.v*Math.sin(S.th)*dt;S.dist+=Math.abs(S.v)*dt;
+  S.batt=Math.max(0,S.batt-dt*.02);
+  if(act!==S.act){log.unshift([act,why]);log.length=Math.min(log.length,4);if(t-spoke>2){speak(act);spoke=t}}
+  Object.assign(S,{act,why,conf});
+  if(live){const p=trail.at(-1);if(!p||Math.hypot(p[0]-S.x,p[1]-S.y)>.15){trail.push([S.x,S.y]);if(trail.length>200)trail.shift()}
+    objs.forEach(o=>{const[f,l]=rel(o.x,o.y);if(f>0&&f<4&&Math.abs(l/f)<.8)o.seen=true})}
+}
+const line=(p,col=INK,a=.7,wd=1.5)=>{g.globalAlpha=a;g.strokeStyle=col;g.lineWidth=wd;g.beginPath();p.forEach((q,i)=>i?g.lineTo(...q):g.moveTo(...q));g.stroke();g.globalAlpha=1};
+const txt=(s,x,y,size=15,col=INK,al='left',b='')=>{g.font=`${b} ${size+1}px ${font.value},monospace`;g.textAlign=al;g.fillStyle=col;g.shadowColor='#000';g.shadowBlur=5;g.fillText(s,x,y);g.shadowBlur=0};
+const arc=(x,y,r,a,b,col=INK,al=.6,wd=1.5)=>{g.globalAlpha=al;g.strokeStyle=col;g.lineWidth=wd;g.beginPath();g.arc(x,y,r,a,b);g.stroke();g.globalAlpha=1};
+
+function scene(){
+  hits=[];
+  if(photo){const k=Math.max(W/photo.width,H/photo.height);g.drawImage(photo,CX-photo.width*k/2,CY-photo.height*k/2,photo.width*k,photo.height*k);return}
+  const sky=g.createLinearGradient(0,0,0,H);
+  (depth?[[0,'#05061a'],[.44,'#14206b'],[.6,'#1f8a8a'],[1,'#e8a13a']]:[[0,'#56636b'],[.44,'#9aa3a3'],[.45,'#4a4d49'],[1,'#22241f']]).forEach(s=>sky.addColorStop(...s));
+  g.fillStyle=sky;g.fillRect(0,0,W,H);
+  for(let i=-7;i<=7;i++)for(const[a,b]of[[[i,-7],[i,7]],[[-7,i],[7,i]]]){
+    let p=rel(...a),q=rel(...b);if(p[0]<.25&&q[0]<.25)continue;
+    const clip=(u,v)=>{const k=(.25-u[0])/(v[0]-u[0]);return[.25,u[1]+(v[1]-u[1])*k]};
+    if(p[0]<.25)p=clip(p,q);if(q[0]<.25)q=clip(q,p);line([pr(...p),pr(...q)],'#fff',.13,1)}
+  objs.map(o=>[o,...rel(o.x,o.y)]).filter(a=>a[1]>.35).sort((a,b)=>b[1]-a[1]).forEach(([o,f,l])=>{
+    const[x,y]=pr(f,l),w=o.w*F/f,h=o.h*F/f;
+    g.fillStyle=depth?`hsl(${Math.min(240,f*45)} 85% 55%)`:o.label=='cone'?'#b9622f':'#6d6455';
+    g.fillRect(x-w/2,y-h,w,h);
+    if(f<5&&x>0&&x<W)hits.push({o,f,x:x-w/2,y:y-h,w,h})});
+}
+function boxes(){
+  hits.forEach(({o,f,x,y,w,h})=>{const u=o.label.startsWith('tmp'),col=u?AMB:ICE,k=Math.min(18,w/3);
+    for(const[cx,cy,sx,sy]of[[x,y,1,1],[x+w,y,-1,1],[x,y+h,1,-1],[x+w,y+h,-1,-1]])line([[cx+sx*k,cy],[cx,cy],[cx,cy+sy*k]],col,1,2);
+    line([[x+w,y],[x+w+22,y-22],[x+w+170,y-22]],col,.6,1);
+    txt(o.label,x+w+26,y-29,17,col,'left','bold');
+    txt((f?f.toFixed(1)+' m, ':'')+(u?(host?'unnamed':'click to name'):Math.round(o.conf*100)+'% match'),x+w+26,y-5,13)});
+}
+function panels(){
+  // decisions
+  txt('Onboard decision',48,110,13,ICE);txt(S.act,48,142,24,S.act=='Hard stop'?RED:AMB,'left','bold');txt(S.why,48,166,14);
+  line([[48,182],[308,182]],INK,.25,3);line([[48,182],[48+260*S.conf,182]],AMB,1,3);txt(Math.round(S.conf*100)+'%',318,187,12);
+  log.slice(1).forEach(([a,w],i)=>{g.globalAlpha=.6-i*.17;txt(a+', '+w,48,210+i*22,12);g.globalAlpha=1});
+  // odometry
+  txt('Odometry',48,H-155,13,ICE);
+  [['x',S.x.toFixed(2)+' m'],['y',S.y.toFixed(2)+' m'],['travelled',S.dist.toFixed(1)+' m'],['turn rate',S.w.toFixed(2)+' rad/s']].forEach(([k,v],i)=>{txt(k,48,H-125+i*27,14);txt(v,290,H-125+i*27,17,INK,'right')});
+  // battery
+  for(let i=0;i<20;i++){g.fillStyle=i<S.batt/5?(S.batt<20?RED:ICE):'#ffffff22';g.fillRect(CX-148+i*15,H-70,10,16)}
+  txt('Battery '+(host?(S.volts?S.volts.toFixed(1)+' V':'--'):Math.round(S.batt)+'%'),CX,H-28,14,INK,'center');
+  // map
+  const r0=H<700||W<1400?115:150,R=big?H*.36:r0,cx=big?CX:W-r0-40,cy=big?CY:H-r0-50,k=R/6,P=(x,y)=>{const[f,l]=rel(x,y);return[cx-l*k,cy-f*k]};
+  g.save();g.beginPath();g.arc(cx,cy,R,0,TAU);g.fillStyle=big?'#000c':'#0006';g.fill();g.clip();
+  for(let i=-7;i<=7;i++){line([P(i,-7),P(i,7)],ICE,.1,1);line([P(-7,i),P(7,i)],ICE,.1,1)}
+  if(trail.length>1)line(trail.map(p=>P(...p)),ICE,.9,2);
+  g.setLineDash([5,6]);if(!host)line([[S.x,S.y],way[wp]].map(p=>P(...p)),AMB,.9);g.setLineDash([]);
+  objs.filter(o=>o.seen).forEach(o=>{const[x,y]=P(o.x,o.y),u=o.label.startsWith('tmp');g.fillStyle=u?AMB:INK;g.fillRect(x-4,y-4,8,8);if(big)txt(o.label,x+9,y+4,13)});
+  g.fillStyle=ICE+'33';g.beginPath();g.moveTo(cx,cy);g.arc(cx,cy,4*k,-2.27,-.87);g.fill();
+  g.restore();arc(cx,cy,R,0,TAU);arc(cx,cy,R+9,-2,-1.14,ICE,1,4);
+  line([[cx,cy-10],[cx+7,cy+8],[cx-7,cy+8],[cx,cy-10]],INK,1,2);
+  txt(live?'Map updating':'Map held',cx,cy+R+28,14,live?INK:AMB,'center');
+}
+function fit(){const cw=c.clientWidth,ch=c.clientHeight;if(!cw||!ch)return;const h=ch<500?640:900;W=h*cw/ch;H=h;if(W<1200){W=1200;H=W*ch/cw}
+  CX=W/2;CY=H/2;F=Math.min(H,900);const d=Math.min(devicePixelRatio||1,2),pw=Math.round(cw*d),ph=Math.round(ch*d);
+  if(c.width!=pw||c.height!=ph){c.width=pw;c.height=ph}g.setTransform(pw/W,0,0,ph/H,0,0)}
+function frame(now){
+  const dt=Math.min(.05,(now-(frame.l||now))/1000);frame.l=now;fit();step(dt);scene();
+  const v=g.createRadialGradient(CX,CY,H*.4,CX,CY,W*.6);v.addColorStop(0,'#0000');v.addColorStop(1,'#000c');g.fillStyle=v;g.fillRect(0,0,W,H);
+  if(host)liveBoxes();if(!photo||host)boxes();
+  hud();if(!clean)panels();
+  if(stick){arc(stick.x,stick.y,80,0,TAU,ICE,.8,2);arc(stick.x-stick.w*80,stick.y-stick.v*80,24,0,TAU,ICE,1,3)}
+  host?linkStatus():txt(manual?'Drag anywhere to drive':'Simulated feed',CX,H-100,13,INK,'center');
+  requestAnimationFrame(frame);
+}
+function hud(){
+  const hd=(360-S.th*180/Math.PI)%360;
+  for(let d=Math.ceil((hd-50)/5)*5;d<=hd+50;d+=5){const x=CX+(d-hd)*6,m=d%15==0;line([[x,48],[x,m?64:56]]);if(m)txt((d+360)%360,x,40,13,INK,'center')}
+  line([[CX,68],[792,80],[808,80],[CX,68]],ICE,1);txt(Math.round(hd)%360+'°',CX,104,20,ICE,'center','bold');
+  arc(CX,CY,110,-2.6,-.55);arc(CX,CY,110,.55,2.6);arc(CX,CY,6,0,TAU,ICE,1);
+  for(const s of[-1,1])line([[CX+s*24,CY],[CX+s*60,CY]]);
+  const tape=(x,s,val,label)=>{const al=s>0?'left':'right';for(let i=-7;i<=7;i++){const n=(Math.round(val*10)+i),y=CY-(n-val*10)*28;line([[x,y],[x+s*(n%5?8:18),y]],INK,.45);if(n%5==0&&Math.abs(y-CY)>30)txt((n/10).toFixed(1),x+s*26,y+5,12,INK,al)}
+    txt(val.toFixed(2),x+s*26,458,26,ICE,al,'bold');txt(label,x,CY+240,13,INK,'center')};
+  tape(CX-Math.min(320,W*.23),-1,S.v,'Speed, m/s');if(!host)tape(CX+Math.min(320,W*.23),1,Math.min(9,S.near),'Clearance, m');
+}
+function setMode(m){manual=m;stick=null;keys={};mode.textContent=m?'Manual':'Auto';mode.style.color=m?AMB:ICE}
+mode.onclick=()=>setMode(!manual);
+function tasks(){const v=task.value||'patrol';task.replaceChildren(...[['patrol','Patrol'],['home','Return to start'],['hold','Hold position'],...objs.map((o,i)=>[i,'Find '+o.label])].map(([v,n])=>new Option(n,v)));task.value=v}
+tasks();
+gear.onclick=()=>{p.hidden=!p.hidden;gear.setAttribute('aria-expanded',!p.hidden)};
+function sync(){depth=dep.checked;live=liv.checked;big=bg.checked;clean=cln.checked}
+p.onchange=e=>{sync();if(e.target==task)setMode(false);if(e.target==say)speak('Spoken responses on')};
+load.onclick=()=>f.click();
+const at=e=>{const r=c.getBoundingClientRect();return[(e.clientX-r.left)*W/r.width,(e.clientY-r.top)*H/r.height]};
+c.onpointerdown=e=>{const[x,y]=at(e);p.hidden=true;
+  const h=!photo&&hits.findLast(h=>h.o.label.startsWith('tmp')&&x>h.x-20&&x<h.x+h.w+180&&y>h.y-45&&y<h.y+h.h+20);
+  if(h){e.preventDefault();naming=h.o;n.style.display='block';n.value='';n.focus();return}
+  if(manual){stick={x,y,v:0,w:0,id:e.pointerId};c.setPointerCapture(e.pointerId)}};
+c.onpointermove=e=>{if(!stick||e.pointerId!=stick.id)return;const[x,y]=at(e),lim=a=>Math.max(-1,Math.min(1,a/80));stick.v=lim(stick.y-y);stick.w=lim(stick.x-x)};
+c.onpointerup=c.onpointercancel=e=>{if(stick&&e.pointerId==stick.id)stick=null};
+n.onkeydown=e=>{if(e.key=='Enter'&&n.value.trim()){naming.label=n.value.trim();naming.conf=1;tasks()}if(e.key=='Enter'||e.key=='Escape')n.style.display='none'};
+onkeydown=e=>{if(['INPUT','SELECT'].includes(e.target.tagName)||e.ctrlKey||e.metaKey)return;const k=e.key.toLowerCase();
+  if(/^(arrow\w+|[wasd])$/.test(k)){e.preventDefault();if(!manual)setMode(true);keys[k]=1}
+  const box={v:dep,m:liv,b:bg,h:cln}[k];if(box&&!e.repeat){box.checked=!box.checked;sync()}};
+onkeyup=e=>keys[e.key.toLowerCase()]=0;onblur=()=>keys={};
+f.onchange=async()=>{if(f.files[0])try{photo=await createImageBitmap(f.files[0])}catch(e){photo=null}};
+const host=new URLSearchParams(location.search).get('ros')||(location.protocol=='http:'?location.hostname:'');
+let ws,up=false,seen=-1e9,dets=[],brain=null,last=null,cmd=[0,0],was=false;
+const send=o=>up&&ws.send(JSON.stringify(o)),pub=(topic,msg)=>send({op:'publish',topic,msg});
+const drive=(v,w)=>pub('/hud/cmd_vel',{linear:{x:v,y:0,z:0},angular:{x:0,y:0,z:w}});
+const json=s=>{try{return JSON.parse(s)}catch(e){return null}};
+const volts=v=>{S.volts=v>100?v/100:v;S.batt=Math.max(0,Math.min(100,(S.volts-9.6)/3*100))};
+const stale=()=>performance.now()-seen>1000;
+const subs={
+ '/camera/color/image_raw/compressed':['sensor_msgs/msg/CompressedImage',m=>{const im=new Image;im.onload=()=>{photo=im;seen=performance.now()};im.src='data:image/jpeg;base64,'+m.data}],
+ '/odom':['nav_msgs/msg/Odometry',m=>{const{position:a,orientation:q}=m.pose.pose;if(last)S.dist+=Math.hypot(a.x-last.x,a.y-last.y);last=a;S.x=a.x;S.y=a.y;S.th=Math.atan2(2*(q.w*q.z+q.x*q.y),1-2*(q.y*q.y+q.z*q.z));S.v=m.twist.twist.linear.x;S.w=m.twist.twist.angular.z}],
+ '/voltage':['std_msgs/msg/Float32',m=>volts(m.data)],
+ '/battery_state':['sensor_msgs/msg/BatteryState',m=>volts(m.voltage)],
+ '/hud/decision':['std_msgs/msg/String',m=>brain=json(m.data)],
+ '/hud/detections':['std_msgs/msg/String',m=>dets=json(m.data)||[]]};
+function connect(){ws=new WebSocket('ws://'+host+':9090');
+  ws.onopen=()=>{up=true;for(const[topic,[type]]of Object.entries(subs))send({op:'subscribe',topic,type,queue_length:1,throttle_rate:topic.includes('image')?66:0});
+    send({op:'advertise',topic:'/hud/cmd_vel',type:'geometry_msgs/msg/Twist'});send({op:'advertise',topic:'/hud/task',type:'std_msgs/msg/String'})};
+  ws.onmessage=e=>{const d=json(e.data);if(d&&d.op=='publish')subs[d.topic]?.[1](d.msg)};
+  ws.onclose=()=>{up=false;setMode(false);setTimeout(connect,2000)}}
+function liveStep(){
+  const k=keys,max=+vm.value;cmd=[0,0];
+  if(manual&&up&&!stale())cmd=[k.w||k.arrowup?max:k.s||k.arrowdown?-max:stick?stick.v*max:0,k.a||k.arrowleft?1.1:k.d||k.arrowright?-1.1:stick?stick.w*1.1:0];
+  const act=manual?'Manual drive':brain?.action||'Standing by',why=manual?'you have control':brain?.reason||'no onboard decision yet';
+  if(act!==S.act){log.unshift([act,why]);log.length=Math.min(log.length,4);speak(act)}
+  Object.assign(S,{act,why,conf:manual?1:brain?.conf??0});
+  const a=trail.at(-1);if(live&&last&&(!a||Math.hypot(a[0]-S.x,a[1]-S.y)>.15)){trail.push([S.x,S.y]);if(trail.length>200)trail.shift()}
+}
+function liveBoxes(){if(!photo.naturalWidth)return;const k=Math.max(W/photo.width,H/photo.height),pw=photo.width*k,ph=photo.height*k;
+  hits=dets.map(d=>({o:{label:String(d.label),conf:d.conf??0},f:d.dist||0,x:CX-pw/2+d.box[0]*pw,y:CY-ph/2+d.box[1]*ph,w:d.box[2]*pw,h:d.box[3]*ph}))}
+function linkStatus(){const bad=!up?'Link lost':stale()?'No fresh video, driving locked':'';
+  txt(bad||(manual?'Drag anywhere to drive':'Live'),CX,H-100,bad?20:13,bad?RED:INK,'center')}
+if(host){objs.length=0;photo=document.createElement('canvas');photo.width=16;photo.height=9;S.batt=0;tasks();task.value='hold';
+  task.addEventListener('change',()=>pub('/hud/task',{data:task.value}));
+  setInterval(()=>{if(manual||was)drive(...(manual?cmd:[0,0]));was=!!manual},100);
+  document.onvisibilitychange=()=>{if(document.hidden){setMode(false);drive(0,0)}};
+  connect()}
+for(const x of["'Courier Prime'","'B612 Mono'"])for(const y of['','bold '])document.fonts?.load(y+'16px '+x);
+requestAnimationFrame(frame);
+</script></body></html>
